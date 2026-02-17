@@ -38,7 +38,13 @@ sub load {
 
         $self->{loaded_context} .= ($self->{engine}->prompt($self->{state})//'').">$command\n";
 
-        $self->_do($command, $body->{result});
+        my %new_result = $self->_do($command, $body->{result});
+
+        if ($new_result{display} && $new_result{display} ne ($body->{display} // '')) {
+            $self->{loaded_context} .= "!! permuting state with this replay produced different text !!\n";
+            $self->{loaded_context} .= "orig: ".($body->{display}//'<undef>')."\n";
+            $self->{loaded_context} .= "new : $new_result{display}\n";
+        }
 
         $self->{loaded_context} .= "$body->{display}\n" if $body->{display};
     }
@@ -94,7 +100,7 @@ sub _do {
         command   => $command,
         arguments => $string,
         result    => $result,
-        display   => ($handlers{display} ? $handlers{display}($result) : $result),
+        display   => ($handlers{display} ? scalar $handlers{display}($result) : $result),
         skip_log  => !exists $handlers{permute},
     );
 }
@@ -124,16 +130,35 @@ sub prompt { defined $_[1]{turn} ? "$_[1]{turn} $_[1]{phase}" : "" }
         permute => sub {
             my $shuffled_decks = shift;
 
+            my $card_id = 1;
+
+            my %inflated;
+
+            for my $card (
+                (map { [p1 => $_] } 0..$#{$shuffled_decks->{p1}}),
+                (map { [p2 => $_] } 0..$#{$shuffled_decks->{p2}}),
+            ) {
+                my ($player, $i) = @$card;
+                my $title = $shuffled_decks->{$player}[$i];
+                $inflated{$player}[$i] = {
+                    title     => $title,
+                    _id       => $card_id++,
+                    _owner    => $player,
+                    _location => 'deck',
+                    %{$s->{card_descriptions}{$title}//{}},
+                };
+            }
+
             for my $player (qw(p1 p2)) {
                 $s->{$player} = {
-                    deck => $shuffled_decks->{$player},
-                    hand => [
-                        shift @{$shuffled_decks->{$player}},
-                        shift @{$shuffled_decks->{$player}},
-                        shift @{$shuffled_decks->{$player}},
-                        shift @{$shuffled_decks->{$player}},
-                        shift @{$shuffled_decks->{$player}},
-                    ],
+                    deck => $inflated{$player},
+                    hand => [ map { $_->{_location} = 'hand'; $_ } grep {defined} (
+                        shift @{$inflated{$player}},
+                        shift @{$inflated{$player}},
+                        shift @{$inflated{$player}},
+                        shift @{$inflated{$player}},
+                        shift @{$inflated{$player}},
+                    )],
                     monster_zone => [undef, undef, undef, undef, undef],
                     field_zone => [undef],
                     spell_trap_zone => [undef, undef, undef, undef, undef],
@@ -143,36 +168,37 @@ sub prompt { defined $_[1]{turn} ? "$_[1]{turn} $_[1]{phase}" : "" }
 
             $s->{extra_monster_zone} = [undef, undef];
 
-            $s->{turn}     = 'p1';
-            $s->{not_turn} = 'p2';
-            $s->{phase}    = 'standby';
+            $s->{turn}        = 'p1';
+            $s->{not_turn}    = 'p2';
+            $s->{phase}       = 'standby';
+            $s->{turn_number} = 1;
         },
     },
 
     hand => sub { my ($s, $c) = @_;
-        display => sub { my $i = 1; join $/, map { "".$i++.". $_" } @{$s->{$s->{turn}}{hand}//[]} },
+        display => sub { my $i = 1; join $/, map { "".$i++.". $_->{title}" } @{$s->{$s->{turn}}{hand}//[]} },
     },
 
     field => sub { my ($s, $c) = @_;
         display => sub {
-            "p1 monster zone: ".join(", ", map $_ // '', @{$s->{p1}{monster_zone}//[]})."\n".
-            "p2 monster zone: ".join(", ", map $_ // '', @{$s->{p2}{monster_zone}//[]});
+            "p1 monster zone: ".join(", ", map $_->{title} // '', @{$s->{p1}{monster_zone}//[]})."\n".
+            "p2 monster zone: ".join(", ", map $_->{title} // '', @{$s->{p2}{monster_zone}//[]});
         },
     },
 
     desc => sub { my ($s, $c) = @_;
-        display => sub { $s->{card_descriptions}{$s->{$s->{turn}}{hand}[$c-1]}{desc} },
+        display => sub { $s->{$s->{turn}}{hand}[$c-1]{desc} },
     },
 
     summon => sub { my ($s, $c) = @_; my $message;
         permute => sub {
+            $message = "must supply two numbers, position in hand, position in monster zone", return
+                unless $c =~ /\A(\d+) +(\d+)\z/;
+            my ($which_in_hand, $which_monster_slot) = ($1, $2);
             $message = "not in main phase", return unless $s->{phase} =~ /\A(mp1|mp2)\z/;
-            for my $i (0..$#{$s->{$s->{turn}}{monster_zone}}) {
-                next if defined $s->{$s->{turn}}{monster_zone}[$i];
-                $s->{$s->{turn}}{monster_zone}[$i] = splice @{$s->{$s->{turn}}{hand}}, $c-1, 1;
-                return;
-            }
-            $message = "no available slots in your monster zone";
+            $message = "monster zone spot not available", return if defined $s->{$s->{turn}}{monster_zone}[$which_monster_slot-1];
+            $s->{$s->{turn}}{monster_zone}[$which_monster_slot-1] = splice @{$s->{$s->{turn}}{hand}}, $which_in_hand-1, 1;
+            $s->{$s->{turn}}{monster_zone}[$which_monster_slot-1]{_summoned_on_turn} = $s->{turn_number};
         },
         display => sub { $message },
     },
@@ -186,6 +212,7 @@ sub prompt { defined $_[1]{turn} ? "$_[1]{turn} $_[1]{phase}" : "" }
                 my $becoming = $s->{not_turn};
                 $s->{not_turn} = $s->{turn};
                 $s->{turn} = $becoming;
+                $s->{turn_number}++;
             }
         },
     },
@@ -194,31 +221,28 @@ sub prompt { defined $_[1]{turn} ? "$_[1]{turn} $_[1]{phase}" : "" }
         display => sub {
             my $display = "";
 
-            my $id = 0;
-
-            my @candidates = (
-                (map { ['your hand',             $_, $s->{card_descriptions}{$_}, $id++] } @{$s->{$s->{turn}}{hand}}),
-                (map { ['your main deck',        $_, $s->{card_descriptions}{$_}, $id++] } @{$s->{$s->{turn}}{deck}}),
-                (map { ['your graveyard',        $_, $s->{card_descriptions}{$_}, $id++] } @{$s->{$s->{turn}}{gy}}),
-                (map { ['your monster zone',     $_, $s->{card_descriptions}{$_}, $id++] } grep defined, @{$s->{$s->{turn}}{monster_zone}}),
-                (map { ['your field zone',       $_, $s->{card_descriptions}{$_}, $id++] } grep defined, @{$s->{$s->{turn}}{field_zone}}),
-                (map { ['your spell/trap zone',  $_, $s->{card_descriptions}{$_}, $id++] } grep defined, @{$s->{$s->{turn}}{spell_trap_zone}}),
-                (map { ['enemy monster zone',    $_, $s->{card_descriptions}{$_}, $id++] } grep defined, @{$s->{$s->{not_turn}}{monster_zone}}),
-                (map { ['extra monster zone',    $_, $s->{card_descriptions}{$_}, $id++] } grep defined, @{$s->{extra_monster_zone}}),
+            my @candidates = grep { defined } (
+                @{$s->{$s->{turn}}{hand}},
+                @{$s->{$s->{turn}}{deck}},
+                @{$s->{$s->{turn}}{gy}},
+                @{$s->{$s->{turn}}{monster_zone}},
+                @{$s->{$s->{turn}}{field_zone}},
+                @{$s->{$s->{turn}}{spell_trap_zone}},
+                @{$s->{$s->{not_turn}}{monster_zone}},
+                @{$s->{extra_monster_zone}},
             );
-            print "there are ".scalar(@candidates)." candidates:\n".join("", map "  - $_->[1] in $_->[0]\n", @candidates)."\n";
+            print "there are ".scalar(@candidates)." candidates:\n".join("", map "  - $_->{title}: $_->{_owner}'s, in: $_->{_location}\n", @candidates)."\n";
 
-            for (@candidates) {
-                my ($location, $card, $card_info, $_id) = @$_;
-                EFFECT: for my $effect_key (sort keys %{$card_info->{effects}}) {
-                    my $effect = $card_info->{effects}{$effect_key};
+            for my $card (@candidates) {
+                EFFECT: for my $effect_key (sort keys %{$card->{effects}}) {
+                    my $effect = $card->{effects}{$effect_key};
 
                     for my $condition (@{$effect->{conditions}}) {
-                        next EFFECT unless evaluate_expression($condition, $_id, \@candidates);
+                        next EFFECT unless evaluate_expression($condition, $card, \@candidates);
                     }
 
                     # if we get here: $effect is available
-                    $display .= "A \"$card\" in $location can activate: $effect_key\n";
+                    $display .= "A \"$card->{title}\" in $card->{_location} can activate: $effect_key\n";
                 }
             }
 
@@ -228,7 +252,7 @@ sub prompt { defined $_[1]{turn} ? "$_[1]{turn} $_[1]{phase}" : "" }
 );
 
 sub evaluate_expression {
-    my ($condition, $this_id, $candidates) = @_;
+    my ($condition, $card, $candidates) = @_;
 
     my @filtered = @$candidates;
 
