@@ -198,7 +198,7 @@ sub prompt { defined $_[1]{turn} ? "$_[1]{turn} $_[1]{phase}" : "" }
             $message = "not in main phase", return unless $s->{phase} =~ /\A(mp1|mp2)\z/;
             $message = "monster zone spot not available", return if defined $s->{$s->{turn}}{monster_zone}[$which_monster_slot-1];
             $s->{$s->{turn}}{monster_zone}[$which_monster_slot-1] = splice @{$s->{$s->{turn}}{hand}}, $which_in_hand-1, 1;
-            $s->{$s->{turn}}{monster_zone}[$which_monster_slot-1]{_summoned_on_turn} = $s->{turn_number};
+            push @{$s->{$s->{turn}}{monster_zone}[$which_monster_slot-1]{_log}{$s->{turn_number}} //= []}, [summoned => {to => $which_monster_slot}];
         },
         display => sub { $message },
     },
